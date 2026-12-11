@@ -1,0 +1,681 @@
+/* Creed to Commerce™ – Madinah Walk & Drive Tracker
+ * Plain JavaScript, no build step. Data is stored only in this browser (localStorage).
+ */
+(function () {
+  "use strict";
+
+  // ---------- Storage ----------
+  const KEY_TRIPS = "c2c_madinah_trips_v1";
+  const KEY_SETTINGS = "c2c_madinah_settings_v1";
+  const monthNormal = () => MADINAH_CLIMATE[new Date().getMonth()];
+
+  const DEFAULTS = {
+    weight: 75,               // kg, typical healthy adult
+    temp: null,               // null = use this month's Madinah average high
+    walkPace: 5.0,            // km/h in cool weather
+    driveSpeed: 25,           // km/h average door to door in central Madinah traffic
+    parkMin: 5,               // minutes to park and walk to the gate
+    economy: 9.0,             // L/100 km, mid-size sedan in city driving
+    price: 2.18,              // SAR/L, Gasoline 91 (Aramco, Oct 2026)
+    name: ""
+  };
+
+  const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch { return d; } };
+  let settings = Object.assign({}, DEFAULTS, load(KEY_SETTINGS, {}));
+  let trips = load(KEY_TRIPS, []);
+  const saveTrips = () => localStorage.setItem(KEY_TRIPS, JSON.stringify(trips));
+  const saveSettings = () => localStorage.setItem(KEY_SETTINGS, JSON.stringify(settings));
+  const currentTemp = () => (settings.temp == null || settings.temp === "" ? monthNormal().hi : Number(settings.temp));
+
+  // ---------- Helpers ----------
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const fmt = (n, d = 1) => Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const fmtMin = (m) => {
+    if (!isFinite(m)) return "–";
+    const h = Math.floor(m / 60), mm = Math.round(m % 60);
+    return h ? `${h} h ${mm} min` : `${Math.max(1, Math.round(m))} min`;
+  };
+  const hms = (s) => [Math.floor(s / 3600), Math.floor(s / 60) % 60, Math.floor(s % 60)].map((x) => String(x).padStart(2, "0")).join(":");
+  function haversineKm(a, b) {
+    const R = 6371, toR = Math.PI / 180;
+    const dLat = (b.lat - a.lat) * toR, dLng = (b.lng - a.lng) * toR;
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * toR) * Math.cos(b.lat * toR) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+
+  // ---------- Estimation model ----------
+  // Walking MET by speed, from the Compendium of Physical Activities (level ground, firm surface).
+  function walkMET(kmh) {
+    if (kmh < 3.2) return 2.8;
+    if (kmh < 4.0) return 3.0;
+    if (kmh < 4.8) return 3.5;
+    if (kmh < 5.6) return 4.3;
+    if (kmh < 6.4) return 5.0;
+    return 6.3;
+  }
+  // Heat slows a healthy adult down and costs a little extra energy (thermoregulation).
+  const walkHeatSpeed = (t) => (t >= 38 ? 0.85 : t >= 32 ? 0.92 : 1);
+  const walkHeatKcal = (t) => (t >= 38 ? 1.10 : t >= 32 ? 1.05 : 1);
+  // Air conditioning load raises fuel use in a Madinah summer.
+  const acFuel = (t) => (t >= 38 ? 1.18 : t >= 32 ? 1.12 : t >= 26 ? 1.06 : 1);
+  const DRIVE_MET = 2.5;       // Compendium: driving an automobile
+  const CO2_PER_L = 2.31;      // kg CO2 per litre of gasoline burned
+
+  function estimate(mode, km, temp, minutesOverride) {
+    const t = temp ?? currentTemp();
+    const w = Number(settings.weight) || DEFAULTS.weight;
+    if (mode === "walk") {
+      const speed = settings.walkPace * walkHeatSpeed(t);
+      const minutes = minutesOverride ?? (km / speed) * 60;
+      const actualSpeed = km / (minutes / 60);
+      const kcal = walkMET(actualSpeed) * w * (minutes / 60) * walkHeatKcal(t);
+      return { mode, km, minutes, kcal, litres: 0, cost: 0, co2: 0, temp: t, speed: actualSpeed };
+    }
+    const moving = (km / settings.driveSpeed) * 60;
+    const minutes = minutesOverride ?? moving + Number(settings.parkMin || 0);
+    const litres = (km * settings.economy / 100) * acFuel(t);
+    const kcal = DRIVE_MET * w * (minutes / 60);
+    return { mode, km, minutes, kcal, litres, cost: litres * settings.price, co2: litres * CO2_PER_L, temp: t, speed: km / (minutes / 60) };
+  }
+
+  // ---------- Map ----------
+  const map = L.map("map", { zoomControl: true }).setView([HARAM.lat, HARAM.lng], 14);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"
+  }).addTo(map);
+  const emojiIcon = (e) => L.divIcon({ className: "pin", html: e, iconSize: [28, 28], iconAnchor: [14, 26] });
+  L.marker([HARAM.lat, HARAM.lng], { icon: emojiIcon("🕌"), zIndexOffset: 1000 }).addTo(map)
+    .bindPopup("<b>Masjid an-Nabawi</b><br>The Prophet's Mosque");
+  LANDMARKS.filter((l) => l.id !== "haram").forEach((l) =>
+    L.circleMarker([l.lat, l.lng], { radius: 6, color: "#f4b400", fillColor: "#fff3bf", fillOpacity: 1, weight: 3 })
+      .addTo(map).bindTooltip(l.name));
+
+  let fromPt = null, toPt = { ...HARAM };
+  let fromMarker = null, toMarker = null;
+  const routeLayers = { walk: null, drive: null };
+  let lastCompare = null;
+
+  function nearestName(lat, lng) {
+    let best = null, d = Infinity;
+    LANDMARKS.forEach((l) => { const x = haversineKm({ lat, lng }, l); if (x < d) { d = x; best = l; } });
+    return d < 0.25 ? best.name : `Pinned point (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+  }
+  function setPoint(which, pt) {
+    if (which === "from") {
+      fromPt = pt;
+      if (fromMarker) map.removeLayer(fromMarker);
+      fromMarker = L.marker([pt.lat, pt.lng], { draggable: true, icon: emojiIcon("🟢") }).addTo(map).bindTooltip("From");
+      fromMarker.on("dragend", (e) => { const p = e.target.getLatLng(); setPoint("from", { lat: p.lat, lng: p.lng, name: nearestName(p.lat, p.lng) }); });
+    } else {
+      toPt = pt;
+      if (toMarker) map.removeLayer(toMarker);
+      toMarker = L.marker([pt.lat, pt.lng], { draggable: true, icon: emojiIcon("🏁") }).addTo(map).bindTooltip("To");
+      toMarker.on("dragend", (e) => { const p = e.target.getLatLng(); setPoint("to", { lat: p.lat, lng: p.lng, name: nearestName(p.lat, p.lng) }); });
+    }
+    syncSelects();
+  }
+  let nextClick = "from";
+  map.on("click", (e) => {
+    if (tracking.active) return;
+    const pt = { lat: e.latlng.lat, lng: e.latlng.lng, name: nearestName(e.latlng.lat, e.latlng.lng) };
+    setPoint(nextClick, pt);
+    nextClick = nextClick === "from" ? "to" : "from";
+    status(`${nextClick === "to" ? "From" : "To"} set: ${pt.name}`);
+  });
+
+  // ---------- Selects ----------
+  const fromSel = $("#fromSelect"), toSel = $("#toSelect");
+  function fillSelect(sel) {
+    sel.innerHTML = `<option value="">— choose a place or tap the map —</option><option value="custom" hidden>Pinned point</option>` +
+      LANDMARKS.map((l) => `<option value="${l.id}">${esc(l.name)}</option>`).join("");
+  }
+  fillSelect(fromSel); fillSelect(toSel);
+  function syncSelects() {
+    const match = (pt) => (pt ? (LANDMARKS.find((l) => haversineKm(l, pt) < 0.02) || { id: "custom" }).id : "");
+    fromSel.value = match(fromPt);
+    toSel.value = match(toPt);
+    const c1 = fromSel.querySelector('option[value="custom"]'); c1.textContent = fromPt ? fromPt.name : "Pinned point";
+    const c2 = toSel.querySelector('option[value="custom"]'); c2.textContent = toPt ? toPt.name : "Pinned point";
+  }
+  fromSel.addEventListener("change", () => { const l = LANDMARKS.find((x) => x.id === fromSel.value); if (l) setPoint("from", { ...l }); });
+  toSel.addEventListener("change", () => { const l = LANDMARKS.find((x) => x.id === toSel.value); if (l) setPoint("to", { ...l }); });
+  setPoint("to", { ...HARAM });
+
+  const status = (msg, warn) => { const s = $("#routeStatus"); s.textContent = msg; s.classList.toggle("warn", !!warn); };
+
+  $("#swapBtn").onclick = () => { const f = fromPt, t = toPt; if (t) setPoint("from", t); if (f) setPoint("to", f); };
+  $("#resetPinsBtn").onclick = () => {
+    if (fromMarker) map.removeLayer(fromMarker); fromMarker = null; fromPt = null;
+    clearRoutes(); setPoint("to", { ...HARAM }); nextClick = "from";
+    $("#compareArea").hidden = true; lastCompare = null; status("Pins cleared. Destination reset to Masjid an-Nabawi.");
+  };
+  $("#useMyLocation").onclick = () => {
+    if (!navigator.geolocation) return status("This browser has no location access.", true);
+    status("Finding your location…");
+    navigator.geolocation.getCurrentPosition(
+      (p) => { setPoint("from", { lat: p.coords.latitude, lng: p.coords.longitude, name: "My location" }); map.setView([p.coords.latitude, p.coords.longitude], 15); status("From set to your location."); },
+      (err) => status("Could not get your location: " + err.message, true),
+      { enableHighAccuracy: true, timeout: 15000 }
+    );
+  };
+
+  // ---------- Routing ----------
+  // Real street routes from the free OSRM servers run by FOSSGIS (routing.openstreetmap.de).
+  // If that service is unreachable, fall back to straight-line distance x a detour factor.
+  const DETOUR = { walk: 1.25, drive: 1.35 };
+  async function fetchRoute(mode, a, b) {
+    const profile = mode === "walk" ? "routed-foot" : "routed-car";
+    const url = `https://routing.openstreetmap.de/${profile}/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson`;
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 9000);
+    try {
+      const r = await fetch(url, { signal: ctl.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      if (!j.routes || !j.routes.length) throw new Error("no route");
+      return { km: j.routes[0].distance / 1000, coords: j.routes[0].geometry.coordinates.map(([x, y]) => [y, x]), source: "street route" };
+    } catch (e) {
+      const km = haversineKm(a, b) * DETOUR[mode];
+      return { km, coords: [[a.lat, a.lng], [b.lat, b.lng]], source: "estimate", error: e.message };
+    } finally { clearTimeout(timer); }
+  }
+  function clearRoutes() { ["walk", "drive"].forEach((m) => { if (routeLayers[m]) map.removeLayer(routeLayers[m]); routeLayers[m] = null; }); }
+
+  async function compare() {
+    if (!fromPt || !toPt) return status("Choose both a From and a To point first.", true);
+    if (haversineKm(fromPt, toPt) < 0.02) return status("From and To are the same place.", true);
+    status("Measuring walking and driving routes…");
+    $("#compareBtn").disabled = true;
+    const [w, d] = await Promise.all([fetchRoute("walk", fromPt, toPt), fetchRoute("drive", fromPt, toPt)]);
+    $("#compareBtn").disabled = false;
+    clearRoutes();
+    routeLayers.walk = L.polyline(w.coords, { color: "#0f9d58", weight: 6, opacity: .85, dashArray: w.source === "estimate" ? "4 10" : "1 9", lineCap: "round" }).addTo(map);
+    routeLayers.drive = L.polyline(d.coords, { color: "#ff7a18", weight: 5, opacity: .8, dashArray: d.source === "estimate" ? "10 8" : null }).addTo(map);
+    map.fitBounds(L.featureGroup([routeLayers.walk, routeLayers.drive]).getBounds(), { padding: [30, 30] });
+    const temp = currentTemp();
+    lastCompare = {
+      from: fromPt.name, to: toPt.name, temp, date: new Date().toISOString(),
+      walk: { ...estimate("walk", w.km, temp), source: w.source },
+      drive: { ...estimate("drive", d.km, temp), source: d.source }
+    };
+    renderCompare();
+    const fell = [w, d].some((r) => r.source === "estimate");
+    status(fell ? "Street routing was unavailable, so distances are straight-line estimates with a detour allowance." : "Routes measured on real streets.", fell);
+  }
+  $("#compareBtn").onclick = compare;
+
+  function statRows(r) {
+    const rows = [
+      ["Distance", `${fmt(r.km, 2)} km`],
+      ["Time", fmtMin(r.minutes)],
+      ["Avg speed", `${fmt(r.speed, 1)} km/h`],
+      ["Calories", `${fmt(r.kcal, 0)} kcal`],
+      ["Fuel", r.mode === "drive" ? `${fmt(r.litres, 2)} L` : "0 L"],
+      ["Fuel cost", r.mode === "drive" ? `${fmt(r.cost, 2)} SAR` : "0 SAR"],
+      ["CO₂", r.mode === "drive" ? `${fmt(r.co2, 2)} kg` : "0 kg"],
+      ["Measured by", r.source]
+    ];
+    return rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  }
+  function barsHTML(groups) {
+    return groups.map(({ label, walk, drive, unit, d = 0 }) => {
+      const max = Math.max(walk, drive, 1e-9);
+      return `<div class="bar-group"><div class="bar-label">${label}</div>
+        <div class="bar"><span class="tag">🚶</span><div class="fill walk" style="width:${(walk / max) * 75}%"></div><b>${fmt(walk, d)} ${unit}</b></div>
+        <div class="bar"><span class="tag">🚗</span><div class="fill drive" style="width:${(drive / max) * 75}%"></div><b>${fmt(drive, d)} ${unit}</b></div></div>`;
+    }).join("");
+  }
+  function renderCompare() {
+    const c = lastCompare; if (!c) return;
+    $("#walkStats").innerHTML = statRows(c.walk);
+    $("#driveStats").innerHTML = statRows(c.drive);
+    $("#compareBars").innerHTML = barsHTML([
+      { label: "Distance", walk: c.walk.km, drive: c.drive.km, unit: "km", d: 2 },
+      { label: "Time", walk: c.walk.minutes, drive: c.drive.minutes, unit: "min", d: 0 },
+      { label: "Calories burned", walk: c.walk.kcal, drive: c.drive.kcal, unit: "kcal", d: 0 },
+      { label: "Fuel used", walk: 0, drive: c.drive.litres, unit: "L", d: 2 }
+    ]);
+    const n = monthNormal();
+    $("#weatherNote").textContent = `Weather used: ${fmt(c.temp, 1)} °C (Madinah average this month: high ${n.hi} °C, low ${n.lo} °C). ` +
+      (c.temp >= 38 ? "Very hot: walk early morning or after Maghrib, carry water." : c.temp >= 32 ? "Hot: shade and water recommended for walks." : "Comfortable walking weather.");
+    const area = $("#compareArea");
+    area.hidden = false; area.classList.remove("go"); void area.offsetWidth;
+    requestAnimationFrame(() => area.classList.add("go"));
+  }
+  $$("[data-save]").forEach((b) => b.addEventListener("click", () => {
+    if (!lastCompare) return;
+    const r = lastCompare[b.dataset.save];
+    addTrip({ date: new Date().toISOString(), mode: r.mode, from: lastCompare.from, to: lastCompare.to, km: r.km, minutes: r.minutes, temp: r.temp, source: r.source === "estimate" ? "planned (estimate)" : "planned", notes: "" });
+    toast(`${r.mode === "walk" ? "Walk" : "Drive"} saved to the trip log.`);
+  }));
+
+  // ---------- Live GPS tracking ----------
+  const tracking = { active: false, paused: false, watchId: null, points: [], km: 0, startMs: 0, elapsedMs: 0, timer: null, line: null, lastPt: null };
+  const trackMode = () => $('input[name="trackMode"]:checked').value;
+  const tStatus = (m, warn) => { const s = $("#trackStatus"); s.textContent = m; s.classList.toggle("warn", !!warn); };
+  function elapsedSec() { return (tracking.elapsedMs + (tracking.active && !tracking.paused ? Date.now() - tracking.startMs : 0)) / 1000; }
+  function updateLive() {
+    const sec = elapsedSec(), mode = trackMode();
+    const e = estimate(mode, tracking.km, currentTemp(), Math.max(sec / 60, 0.01));
+    $("#liveKm").textContent = `${fmt(tracking.km, 2)} km`;
+    $("#liveTime").textContent = hms(sec);
+    $("#liveKcal").textContent = `${fmt(tracking.km > 0 ? e.kcal : 0, 0)} kcal`;
+    $("#liveFuel").textContent = `${fmt(mode === "drive" ? e.litres : 0, 2)} L`;
+  }
+  function onPos(p) {
+    const { latitude: lat, longitude: lng, accuracy } = p.coords;
+    $("#liveAcc").textContent = `±${Math.round(accuracy)} m`;
+    $("#liveToHaram").textContent = `${fmt(haversineKm({ lat, lng }, HARAM), 2)} km`;
+    if (tracking.paused) return;
+    if (accuracy > 40) return tStatus("Waiting for a stronger GPS signal…", true);
+    const pt = { lat, lng, t: p.timestamp };
+    if (tracking.lastPt) {
+      const d = haversineKm(tracking.lastPt, pt);
+      const hrs = Math.max((pt.t - tracking.lastPt.t) / 3600000, 1 / 3600);
+      const maxKmh = trackMode() === "walk" ? 12 : 140;
+      if (d < 0.004) return;                 // ignore GPS jitter under 4 m
+      if (d / hrs > maxKmh) return;          // ignore impossible jumps
+      tracking.km += d;
+    }
+    tracking.lastPt = pt; tracking.points.push([lat, lng]);
+    if (!tracking.line) tracking.line = L.polyline([], { color: "#7048e8", weight: 6 }).addTo(map);
+    tracking.line.addLatLng([lat, lng]);
+    map.panTo([lat, lng]);
+    tStatus(`Tracking ${trackMode() === "walk" ? "walk" : "drive"}…`);
+    updateLive();
+  }
+  function setTrackButtons() {
+    $("#startTrack").disabled = tracking.active;
+    $("#pauseTrack").disabled = !tracking.active;
+    $("#stopTrack").disabled = !tracking.active;
+    $("#discardTrack").disabled = !tracking.active;
+    $("#pauseTrack").textContent = tracking.paused ? "▶ Resume" : "⏸ Pause";
+    $$('input[name="trackMode"]').forEach((i) => (i.disabled = tracking.active));
+  }
+  $("#startTrack").onclick = () => {
+    if (!navigator.geolocation) return tStatus("This browser has no location access.", true);
+    if (!window.isSecureContext) tStatus("Location needs HTTPS. It works on Vercel or localhost.", true);
+    Object.assign(tracking, { active: true, paused: false, points: [], km: 0, startMs: Date.now(), elapsedMs: 0, lastPt: null });
+    if (tracking.line) { map.removeLayer(tracking.line); tracking.line = null; }
+    tracking.watchId = navigator.geolocation.watchPosition(onPos, (e) => tStatus("GPS error: " + e.message, true), { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+    tracking.timer = setInterval(updateLive, 1000);
+    tStatus("Starting GPS…"); setTrackButtons();
+  };
+  $("#pauseTrack").onclick = () => {
+    if (!tracking.paused) { tracking.elapsedMs += Date.now() - tracking.startMs; tracking.paused = true; tStatus("Paused. Distance and time are on hold."); }
+    else { tracking.startMs = Date.now(); tracking.paused = false; tracking.lastPt = null; tStatus("Resumed."); }
+    setTrackButtons();
+  };
+  function endTracking() {
+    if (tracking.watchId != null) navigator.geolocation.clearWatch(tracking.watchId);
+    clearInterval(tracking.timer);
+    if (!tracking.paused) tracking.elapsedMs += Date.now() - tracking.startMs;
+    tracking.active = false; tracking.paused = false; tracking.watchId = null;
+    setTrackButtons();
+  }
+  $("#stopTrack").onclick = () => {
+    endTracking();
+    const minutes = tracking.elapsedMs / 60000;
+    if (tracking.km < 0.01) { tStatus("Trip too short to save (under 10 m).", true); return; }
+    const first = tracking.points[0], last = tracking.points[tracking.points.length - 1];
+    addTrip({
+      date: new Date(Date.now() - tracking.elapsedMs).toISOString(), mode: trackMode(),
+      from: nearestName(first[0], first[1]), to: nearestName(last[0], last[1]),
+      km: tracking.km, minutes, temp: currentTemp(), source: "GPS", notes: ""
+    });
+    tStatus("Trip saved to your log. You can correct it there.");
+    toast("GPS trip saved.");
+  };
+  $("#discardTrack").onclick = () => {
+    endTracking();
+    if (tracking.line) { map.removeLayer(tracking.line); tracking.line = null; }
+    tracking.km = 0; tracking.elapsedMs = 0; updateLive(); tStatus("Trip discarded.");
+  };
+
+  // ---------- Scenic routes ----------
+  $("#scenicList").innerHTML = SCENIC_ROUTES.map((r, i) => {
+    const l = LANDMARKS.find((x) => x.id === r.from);
+    const km = haversineKm(l, HARAM);
+    return `<article class="scenic" style="--c:${r.color}"><div class="stripe"></div><div class="body">
+      <h3>${esc(r.title)}</h3>
+      <p>${esc(r.blurb)}</p>
+      <div class="row" style="margin-top:4px"><span class="badge ${r.best}">${r.best === "walk" ? "🚶 Lovely on foot" : "🚗 Best by car"}</span>
+      <span class="meta">about ${fmt(km, 1)} km in a straight line</span>
+      <button class="btn ghost" data-scenic="${i}">Show &amp; compare</button></div></div></article>`;
+  }).join("");
+  $$("[data-scenic]").forEach((b) => b.addEventListener("click", () => {
+    const r = SCENIC_ROUTES[b.dataset.scenic];
+    const l = LANDMARKS.find((x) => x.id === r.from);
+    setPoint("from", { ...l }); setPoint("to", { ...HARAM });
+    showTab("plan"); compare();
+  }));
+
+  // ---------- Trip log ----------
+  function recompute(t) {
+    const e = estimate(t.mode, Number(t.km), Number(t.temp), Number(t.minutes));
+    return Object.assign(t, { km: Number(t.km), minutes: Number(t.minutes), temp: Number(t.temp), kcal: e.kcal, litres: e.litres, cost: e.cost, co2: e.co2 });
+  }
+  function addTrip(t) { trips.unshift(recompute({ id: uid(), ...t })); saveTrips(); renderLog(); }
+  function filtered() {
+    const m = $("#filterMode").value, f = $("#filterFrom").value, to = $("#filterTo").value;
+    return trips.filter((t) => (m === "all" || t.mode === m) &&
+      (!f || t.date.slice(0, 10) >= f) && (!to || t.date.slice(0, 10) <= to));
+  }
+  function renderLog() {
+    const list = filtered();
+    $("#logTable tbody").innerHTML = list.map((t) => `<tr class="${t.mode}" data-id="${t.id}">
+      <td><input type="checkbox" class="sel" aria-label="Select trip" /></td>
+      <td>${esc(new Date(t.date).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</td>
+      <td>${t.mode === "walk" ? "🚶 Walk" : "🚗 Drive"}</td>
+      <td class="route">${esc(t.from)} → ${esc(t.to)}${t.notes ? `<br><small>${esc(t.notes)}</small>` : ""}</td>
+      <td>${fmt(t.km, 2)}</td><td>${fmtMin(t.minutes)}</td><td>${fmt(t.kcal, 0)}</td>
+      <td>${fmt(t.litres, 2)}</td><td>${fmt(t.cost, 2)}</td><td>${esc(t.source)}</td>
+      <td><button class="icon-btn" data-edit title="Edit">✏️</button><button class="icon-btn" data-del title="Delete">🗑️</button></td></tr>`).join("");
+    $("#emptyLog").hidden = list.length > 0;
+    $("#emptyLog").textContent = trips.length ? "No trips match these filters." : "No trips yet. The log starts empty: compare a route, track a trip, or add one by hand.";
+    $("#selectAll").checked = false;
+    renderTotals(list);
+  }
+  function sums(list) {
+    const s = { walkKm: 0, driveKm: 0, walkMin: 0, driveMin: 0, walkKcal: 0, driveKcal: 0, litres: 0, cost: 0, co2: 0, n: list.length };
+    list.forEach((t) => {
+      if (t.mode === "walk") { s.walkKm += t.km; s.walkMin += t.minutes; s.walkKcal += t.kcal; }
+      else { s.driveKm += t.km; s.driveMin += t.minutes; s.driveKcal += t.kcal; s.litres += t.litres; s.cost += t.cost; s.co2 += t.co2; }
+    });
+    return s;
+  }
+  function renderTotals(list) {
+    const s = sums(list);
+    $("#totals").innerHTML = [
+      ["Walked", `${fmt(s.walkKm, 2)} km`], ["Driven", `${fmt(s.driveKm, 2)} km`],
+      ["Calories (walking)", `${fmt(s.walkKcal, 0)} kcal`], ["Fuel", `${fmt(s.litres, 2)} L · ${fmt(s.cost, 2)} SAR`]
+    ].map(([k, v]) => `<div class="total"><span>${k}</span><b>${v}</b></div>`).join("");
+    $("#totalsBars").innerHTML = s.n ? barsHTML([
+      { label: "Distance", walk: s.walkKm, drive: s.driveKm, unit: "km", d: 2 },
+      { label: "Time", walk: s.walkMin, drive: s.driveMin, unit: "min", d: 0 },
+      { label: "Calories burned", walk: s.walkKcal, drive: s.driveKcal, unit: "kcal", d: 0 }
+    ]) : "";
+  }
+  ["#filterMode", "#filterFrom", "#filterTo"].forEach((s) => $(s).addEventListener("change", renderLog));
+  $("#selectAll").addEventListener("change", (e) => $$("#logTable .sel").forEach((c) => (c.checked = e.target.checked)));
+
+  // Undo support for deletions
+  let undoStack = null;
+  function removeTrips(ids, label) {
+    const removed = trips.map((t, i) => ({ t, i })).filter(({ t }) => ids.includes(t.id));
+    if (!removed.length) return;
+    trips = trips.filter((t) => !ids.includes(t.id));
+    undoStack = removed; saveTrips(); renderLog();
+    toast(label, () => {
+      undoStack.sort((a, b) => a.i - b.i).forEach(({ t, i }) => trips.splice(Math.min(i, trips.length), 0, t));
+      undoStack = null; saveTrips(); renderLog(); toast("Restored.");
+    });
+  }
+  $("#logTable tbody").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr"); if (!tr) return;
+    const id = tr.dataset.id;
+    if (e.target.closest("[data-del]")) removeTrips([id], "Trip deleted.");
+    if (e.target.closest("[data-edit]")) openEditor(trips.find((t) => t.id === id));
+  });
+  $("#deleteSelected").onclick = () => {
+    const ids = $$("#logTable .sel:checked").map((c) => c.closest("tr").dataset.id);
+    if (!ids.length) return toast("Tick the trips you want to delete first.");
+    removeTrips(ids, `${ids.length} trip${ids.length > 1 ? "s" : ""} deleted.`);
+  };
+  $("#clearAll").onclick = () => {
+    if (!trips.length) return toast("The log is already empty.");
+    removeTrips(trips.map((t) => t.id), `All ${trips.length} trips cleared.`);
+  };
+
+  // Editor (edit + manual add)
+  const dlg = $("#editDialog");
+  let editing = null;
+  const toLocalInput = (iso) => { const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+  function openEditor(t) {
+    editing = t || null;
+    $("#editTitle").textContent = t ? "Correct this trip" : "Add a trip manually";
+    const v = t || { date: new Date().toISOString(), mode: "walk", from: "", to: HARAM.name, km: "", minutes: "", temp: currentTemp(), notes: "" };
+    $("#edDate").value = toLocalInput(v.date); $("#edMode").value = v.mode;
+    $("#edFrom").value = v.from; $("#edTo").value = v.to;
+    $("#edKm").value = v.km === "" ? "" : Number(v.km).toFixed(2);
+    $("#edMin").value = v.minutes === "" ? "" : Number(v.minutes).toFixed(1);
+    $("#edTemp").value = v.temp; $("#edNotes").value = v.notes || "";
+    dlg.showModal();
+  }
+  // Suggest a time when distance is typed for a new trip
+  $("#edKm").addEventListener("change", () => {
+    if (!editing && !$("#edMin").value && $("#edKm").value) {
+      $("#edMin").value = estimate($("#edMode").value, Number($("#edKm").value), Number($("#edTemp").value)).minutes.toFixed(1);
+    }
+  });
+  $("#editForm").addEventListener("submit", (e) => {
+    if (e.submitter && e.submitter.value === "cancel") return;
+    const data = {
+      date: new Date($("#edDate").value).toISOString(), mode: $("#edMode").value,
+      from: $("#edFrom").value.trim(), to: $("#edTo").value.trim(),
+      km: $("#edKm").value, minutes: $("#edMin").value, temp: $("#edTemp").value, notes: $("#edNotes").value.trim()
+    };
+    if (editing) { Object.assign(editing, data, { source: editing.source.replace(/ \(edited\)$/, "") + " (edited)" }); recompute(editing); saveTrips(); renderLog(); toast("Trip corrected."); }
+    else { addTrip({ ...data, source: "manual" }); toast("Trip added."); }
+  });
+  $("#addManual").onclick = () => openEditor(null);
+
+  // Export / import (backup and move between devices)
+  $("#exportJson").onclick = () => {
+    const blob = new Blob([JSON.stringify({ app: "c2c-madinah-tracker", version: 1, trips, settings }, null, 2)], { type: "application/json" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+    a.download = `creed-to-commerce-madinah-trips-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  $("#importJson").addEventListener("change", async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const j = JSON.parse(await f.text());
+      const incoming = (Array.isArray(j) ? j : j.trips || []).filter((t) => t && (t.mode === "walk" || t.mode === "drive") && isFinite(t.km) && isFinite(t.minutes));
+      const have = new Set(trips.map((t) => t.id));
+      let added = 0;
+      incoming.forEach((t) => {
+        if (have.has(t.id)) return;
+        trips.push(recompute({ id: t.id || uid(), date: t.date || new Date().toISOString(), mode: t.mode, from: String(t.from || "?").slice(0, 80), to: String(t.to || "?").slice(0, 80), km: t.km, minutes: t.minutes, temp: isFinite(t.temp) ? t.temp : currentTemp(), source: String(t.source || "imported").slice(0, 40), notes: String(t.notes || "").slice(0, 140) }));
+        added++;
+      });
+      trips.sort((a, b) => b.date.localeCompare(a.date));
+      saveTrips(); renderLog(); toast(`Imported ${added} trip${added === 1 ? "" : "s"}.`);
+    } catch { toast("That file could not be read."); }
+    e.target.value = "";
+  });
+
+  // ---------- Settings ----------
+  const fields = { weight: "#setWeight", walkPace: "#setWalkPace", driveSpeed: "#setDriveSpeed", parkMin: "#setParkMin", economy: "#setEconomy", price: "#setPrice", name: "#setName" };
+  function renderSettings() {
+    Object.entries(fields).forEach(([k, s]) => ($(s).value = settings[k]));
+    $("#setTemp").value = currentTemp();
+    renderAssumptions();
+  }
+  Object.entries(fields).forEach(([k, s]) => $(s).addEventListener("change", () => {
+    const el = $(s);
+    if (k === "name") settings[k] = el.value.trim();
+    else if (el.value !== "" && isFinite(el.value) && el.checkValidity()) settings[k] = Number(el.value);
+    else { el.value = settings[k]; return toast("Please enter a value in the allowed range."); }
+    saveSettings(); afterSettings();
+  }));
+  $("#setTemp").addEventListener("change", (e) => {
+    const v = e.target.value;
+    if (v === "" || !e.target.checkValidity()) { e.target.value = currentTemp(); return; }
+    settings.temp = Number(v); saveSettings(); afterSettings();
+  });
+  $("#useMonthTemp").onclick = () => { settings.temp = null; saveSettings(); afterSettings(); toast(`Using Madinah's average high for this month: ${monthNormal().hi} °C`); };
+  $("#resetSettings").onclick = () => { settings = { ...DEFAULTS }; saveSettings(); afterSettings(); toast("Defaults restored."); };
+  function afterSettings() {
+    renderSettings();
+    if (lastCompare) {
+      const t = currentTemp();
+      lastCompare.temp = t;
+      ["walk", "drive"].forEach((m) => (lastCompare[m] = { ...estimate(m, lastCompare[m].km, t), source: lastCompare[m].source }));
+      renderCompare();
+    }
+  }
+  function renderAssumptions() {
+    const n = monthNormal(), t = currentTemp();
+    $("#assumptionsText").innerHTML = `<ul>
+      <li><b>Weather:</b> ${fmt(t, 1)} °C ${settings.temp == null ? `(this month's Madinah average daily high; low is ${n.lo} °C)` : "(set by you)"}. Madinah normals run from about 24 °C highs in January to 44 °C in August (1991–2020).</li>
+      <li><b>Walking speed:</b> ${settings.walkPace} km/h in cool weather, reduced 8% at 32 °C and above and 15% at 38 °C and above. Today's walking speed is ${fmt(settings.walkPace * walkHeatSpeed(t), 1)} km/h.</li>
+      <li><b>Walking calories:</b> MET value for that speed (Compendium of Physical Activities) × ${settings.weight} kg × hours, plus 5% at 32 °C and 10% at 38 °C for the extra work of staying cool. These are gross calories, including what your body burns at rest.</li>
+      <li><b>Driving time:</b> distance ÷ ${settings.driveSpeed} km/h average door-to-door speed in central Madinah traffic, plus ${settings.parkMin} min to park and reach the gate. Peak prayer times, Ramadan and Hajj season can be much slower.</li>
+      <li><b>Driving calories:</b> MET 2.5 for driving × weight × hours.</li>
+      <li><b>Fuel:</b> ${settings.economy} L/100 km (mid-size sedan, city), plus air conditioning load of 6% at 26 °C, 12% at 32 °C and 18% at 38 °C. Today: ×${acFuel(t).toFixed(2)}.</li>
+      <li><b>Fuel price:</b> ${fmt(settings.price, 2)} SAR/L. Default is Gasoline 91 at 2.18 SAR/L (Aramco, October 2026); prices are reviewed periodically, so update it if it changes. CO₂ uses 2.31 kg per litre.</li>
+      <li><b>Distances:</b> real street routes from OpenStreetMap (FOSSGIS OSRM). If that service cannot be reached, straight-line distance × ${DETOUR.walk} (walk) or × ${DETOUR.drive} (drive).</li>
+      <li><b>GPS tracking:</b> readings less accurate than ±40 m, jitter under 4 m and impossible jumps are ignored.</li>
+    </ul>`;
+  }
+
+  // ---------- PDF reports ----------
+  const BRAND = { green: [15, 157, 88], teal: [11, 143, 138], gold: [244, 180, 0], sun: [255, 122, 24], ink: [31, 41, 51], muted: [95, 107, 122] };
+  function pdfBase(title) {
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF({ unit: "mm", format: "a4" });
+    const W = doc.internal.pageSize.getWidth();
+    // colourful header band
+    const bands = [BRAND.green, BRAND.teal, [28, 126, 214], [112, 72, 232], [214, 51, 108], BRAND.sun, BRAND.gold];
+    bands.forEach((c, i) => { doc.setFillColor(...c); doc.rect((W / bands.length) * i, 0, W / bands.length + 0.5, 4, "F"); });
+    doc.setFillColor(...BRAND.green); doc.rect(0, 4, W, 24, "F");
+    doc.setTextColor(255, 255, 255); doc.setFont("helvetica", "bold"); doc.setFontSize(20);
+    doc.text("Creed to Commerce™", 14, 16);
+    doc.setFont("helvetica", "normal"); doc.setFontSize(10.5);
+    doc.text("Madinah Walk & Drive Tracker", 14, 23);
+    doc.setFontSize(9); doc.text(new Date().toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" }), W - 14, 16, { align: "right" });
+    if (settings.name) doc.text("Prepared for " + settings.name, W - 14, 23, { align: "right" });
+    doc.setTextColor(...BRAND.ink); doc.setFont("helvetica", "bold"); doc.setFontSize(15);
+    doc.text(title, 14, 40);
+    return doc;
+  }
+  function pdfFooter(doc) {
+    const n = doc.getNumberOfPages(), W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight();
+    for (let i = 1; i <= n; i++) {
+      doc.setPage(i); doc.setFontSize(8); doc.setTextColor(...BRAND.muted);
+      doc.text("Creed to Commerce™ · Estimates for healthy adults; not medical or navigation advice. Map data © OpenStreetMap contributors.", 14, H - 8);
+      doc.text(`Page ${i} of ${n}`, W - 14, H - 8, { align: "right" });
+    }
+  }
+  function pdfBars(doc, y, groups) {
+    const x0 = 50, maxW = 110;
+    groups.forEach((g) => {
+      const max = Math.max(g.walk, g.drive, 1e-9);
+      doc.setFont("helvetica", "bold"); doc.setFontSize(9.5); doc.setTextColor(...BRAND.ink); doc.text(g.label, 14, y + 4);
+      [["Walk", g.walk, BRAND.green], ["Drive", g.drive, BRAND.sun]].forEach(([lab, v, c], k) => {
+        const yy = y + k * 6;
+        doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); doc.setTextColor(...BRAND.muted); doc.text(lab, x0 - 12, yy + 4);
+        doc.setFillColor(...c); doc.roundedRect(x0, yy, Math.max((v / max) * maxW, 1), 4.5, 1.5, 1.5, "F");
+        doc.setTextColor(...BRAND.ink); doc.text(`${fmt(v, g.d)} ${g.unit}`, x0 + Math.max((v / max) * maxW, 1) + 2, yy + 3.6);
+      });
+      y += 15;
+    });
+    return y;
+  }
+  function pdfAssumptions(doc, y) {
+    const H = doc.internal.pageSize.getHeight();
+    if (y > H - 70) { doc.addPage(); y = 20; }
+    doc.setFont("helvetica", "bold"); doc.setFontSize(11); doc.setTextColor(...BRAND.green); doc.text("How these numbers were estimated", 14, y); y += 5;
+    doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); doc.setTextColor(...BRAND.ink);
+    const lines = $$("#assumptionsText li").map((li) => "• " + li.textContent.replace(/[₂]/g, "2").replace(/×/g, "x").replace(/÷/g, "/"));
+    lines.forEach((l) => { const w = doc.splitTextToSize(l, 182); if (y + w.length * 4 > H - 14) { doc.addPage(); y = 20; } doc.text(w, 14, y); y += w.length * 4 + 1; });
+    return y;
+  }
+  const pdfSafe = (s) => String(s).replace(/→/g, "->").replace(/[₂]/g, "2").replace(/[^\x20-\x7E -ÿ™–—’•]/g, "");
+
+  $("#routePdfBtn").onclick = () => {
+    const c = lastCompare; if (!c) return;
+    const doc = pdfBase("Walk vs drive comparison");
+    doc.setFont("helvetica", "normal"); doc.setFontSize(10); doc.setTextColor(...BRAND.muted);
+    doc.text(pdfSafe(`From: ${c.from}`), 14, 47); doc.text(pdfSafe(`To: ${c.to}`), 14, 52);
+    doc.text(`Weather assumed: ${fmt(c.temp, 1)} °C   ·   Body weight: ${settings.weight} kg`, 14, 57);
+    const row = (k, f) => [k, f(c.walk), f(c.drive)];
+    autoTable(doc, {
+      startY: 62, theme: "grid",
+      head: [["", "Walking", "Driving"]],
+      body: [
+        row("Distance", (r) => `${fmt(r.km, 2)} km`), row("Time", (r) => fmtMin(r.minutes)),
+        row("Average speed", (r) => `${fmt(r.speed, 1)} km/h`), row("Calories burned", (r) => `${fmt(r.kcal, 0)} kcal`),
+        row("Fuel used", (r) => `${fmt(r.litres, 2)} L`), row("Fuel cost", (r) => `${fmt(r.cost, 2)} SAR`),
+        row("CO2", (r) => `${fmt(r.co2, 2)} kg`), row("Measured by", (r) => r.source)
+      ],
+      headStyles: { fillColor: BRAND.teal }, columnStyles: { 0: { fontStyle: "bold" }, 1: { textColor: BRAND.green }, 2: { textColor: [200, 80, 10] } },
+      styles: { fontSize: 10 }
+    });
+    let y = doc.lastAutoTable.finalY + 10;
+    y = pdfBars(doc, y, [
+      { label: "Time (min)", walk: c.walk.minutes, drive: c.drive.minutes, unit: "min", d: 0 },
+      { label: "Calories", walk: c.walk.kcal, drive: c.drive.kcal, unit: "kcal", d: 0 },
+      { label: "Fuel (L)", walk: 0, drive: c.drive.litres, unit: "L", d: 2 }
+    ]);
+    const scenic = SCENIC_ROUTES.find((r) => LANDMARKS.find((l) => l.id === r.from)?.name === c.from);
+    if (scenic) {
+      y += 2; doc.setFont("helvetica", "bold"); doc.setFontSize(11); doc.setTextColor(...BRAND.green); doc.text(pdfSafe(scenic.title), 14, y); y += 5;
+      doc.setFont("helvetica", "italic"); doc.setFontSize(9.5); doc.setTextColor(...BRAND.ink);
+      const w = doc.splitTextToSize(pdfSafe(scenic.blurb), 182); doc.text(w, 14, y); y += w.length * 4.5 + 6;
+    }
+    pdfAssumptions(doc, y + 2); pdfFooter(doc);
+    doc.save(`creed-to-commerce-walk-vs-drive-${new Date().toISOString().slice(0, 10)}.pdf`);
+  };
+
+  $("#logPdfBtn").onclick = () => {
+    const list = filtered();
+    if (!list.length) return toast("There are no trips to report yet.");
+    const doc = pdfBase("Trip report");
+    const s = sums(list);
+    const m = $("#filterMode").value, f = $("#filterFrom").value, to = $("#filterTo").value;
+    doc.setFont("helvetica", "normal"); doc.setFontSize(10); doc.setTextColor(...BRAND.muted);
+    doc.text(`${list.length} trip${list.length > 1 ? "s" : ""} · ${m === "all" ? "walking and driving" : m === "walk" ? "walking only" : "driving only"}${f || to ? ` · ${f || "start"} to ${to || "today"}` : ""}`, 14, 47);
+    // summary tiles
+    const tiles = [["Walked", `${fmt(s.walkKm, 2)} km`, BRAND.green], ["Driven", `${fmt(s.driveKm, 2)} km`, BRAND.sun],
+      ["Walking calories", `${fmt(s.walkKcal, 0)} kcal`, [214, 51, 108]], ["Fuel", `${fmt(s.litres, 2)} L / ${fmt(s.cost, 2)} SAR`, [112, 72, 232]]];
+    tiles.forEach(([k, v, c], i) => {
+      const x = 14 + i * 46;
+      doc.setFillColor(...c); doc.roundedRect(x, 52, 43, 18, 3, 3, "F");
+      doc.setTextColor(255, 255, 255); doc.setFontSize(8); doc.text(k, x + 3, 57.5);
+      doc.setFont("helvetica", "bold"); doc.setFontSize(v.length > 14 ? 9 : 11.5); doc.text(v, x + 3, 65); doc.setFont("helvetica", "normal");
+    });
+    let y = pdfBars(doc, 78, [
+      { label: "Distance", walk: s.walkKm, drive: s.driveKm, unit: "km", d: 2 },
+      { label: "Time", walk: s.walkMin, drive: s.driveMin, unit: "min", d: 0 },
+      { label: "Calories", walk: s.walkKcal, drive: s.driveKcal, unit: "kcal", d: 0 }
+    ]);
+    autoTable(doc, {
+      startY: y + 2, theme: "striped",
+      head: [["Date", "Mode", "From -> To", "km", "Time", "kcal", "Fuel L", "SAR", "Source"]],
+      body: list.map((t) => [
+        new Date(t.date).toLocaleString("en-GB", { dateStyle: "short", timeStyle: "short" }), t.mode === "walk" ? "Walk" : "Drive",
+        pdfSafe(`${t.from} → ${t.to}${t.notes ? "\n" + t.notes : ""}`), fmt(t.km, 2), fmtMin(t.minutes), fmt(t.kcal, 0),
+        fmt(t.litres, 2), fmt(t.cost, 2), pdfSafe(t.source)]),
+      headStyles: { fillColor: BRAND.green }, styles: { fontSize: 8, cellPadding: 1.8 },
+      columnStyles: { 2: { cellWidth: 58 } },
+      didParseCell: (d) => { if (d.section === "body" && d.column.index === 1) d.cell.styles.textColor = d.cell.raw === "Walk" ? BRAND.green : [200, 80, 10]; },
+      margin: { bottom: 16 }
+    });
+    pdfAssumptions(doc, doc.lastAutoTable.finalY + 10); pdfFooter(doc);
+    doc.save(`creed-to-commerce-trip-report-${new Date().toISOString().slice(0, 10)}.pdf`);
+  };
+
+  // ---------- UI chrome ----------
+  function showTab(name) {
+    $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+    $$(".panel").forEach((p) => p.classList.toggle("active", p.id === "panel-" + name));
+    setTimeout(() => map.invalidateSize(), 50);
+  }
+  $$(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+  let toastTimer;
+  function toast(msg, undo) {
+    const el = $("#toast");
+    el.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button type="button">Undo</button>' : ""}`;
+    if (undo) el.querySelector("button").onclick = () => { el.classList.remove("show"); undo(); };
+    el.classList.add("show"); clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), undo ? 7000 : 3000);
+  }
+  $("#year").textContent = new Date().getFullYear();
+
+  renderSettings(); renderLog(); updateLive();
+  window.__c2c = { estimate, get trips() { return trips; } }; // handy for debugging
+})();
